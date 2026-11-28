@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
@@ -211,6 +211,7 @@ body.ro-badge{position:fixed;right:12px;bottom:12px;background:#eff6ff;color:#25
     </div>
     <div class="top-actions">
       <button class="tbtn sync" id="btnSyncNow" style="background:#ecfdf5;color:#047857">☁️ 立即同步</button>
+      <button class="tbtn" id="btnPullNow" style="background:#eff6ff;color:#1d4ed8">🔄 从云端刷新</button>
       <button class="tbtn notice" id="btnNotice">📢 班级公告</button>
       <button class="tbtn timer" id="btnTimer">⏰ 倒计时</button>
       <button class="tbtn lucky" id="btnLucky">🎲 抽人</button>
@@ -569,6 +570,9 @@ document.addEventListener('DOMContentLoaded', function(){
   let cloudBusy = false;
   let cloudOffline = false;
   let cloudLastFail = false;
+  let dataVersion = 0;      /* 当前内存这套数据对应的版本时间（云端/本机同一个时间戳） */
+  let localDirty = false;   /* 本机有改动还没成功传上云 */
+  let pushLockTs = 0;       /* 上次成功上传的版本时间 */
   function sleep(ms){ return new Promise(function(r){ setTimeout(r, ms); }); }
 
   function isBusyResp(j){
@@ -591,6 +595,13 @@ document.addEventListener('DOMContentLoaded', function(){
   }
 
   /* ================= 云端同步 ================= */
+  const API_DOMAINS = ['https://api.yesapi.net/', 'https://api.yesapi.cn/'];
+  function apiDomainList(){
+    const cur = getApiDomain();
+    const rest = API_DOMAINS.filter(function(d){ return d !== cur; });
+    return [cur].concat(rest);
+  }
+
   async function apiRequest(service, params){
     const body = new URLSearchParams();
     body.append('app_key', CONFIG.APP_KEY);
@@ -598,39 +609,47 @@ document.addEventListener('DOMContentLoaded', function(){
     body.append('format', 'json');
     for(const k in params){ body.append(k, typeof params[k] === 'string' ? params[k] : JSON.stringify(params[k])); }
 
-    /* 跨域参数同时放进 URL，兼容严格模式下的浏览器/微信 WebView */
-    const base = getApiDomain() + '?s=' + service + '&yesapi_allow_origin=1&format=json';
+    /* 两个接口域名轮着试：某个域名/线路被挡时自动切换，切通后记住 */
+    const domains = apiDomainList();
+    for(let di = 0; di < domains.length; di++){
+      const base = domains[di] + '?s=' + service + '&yesapi_allow_origin=1&format=json&_t=' + Date.now();
 
-    /* 首选 POST 表单（大数据也能传） */
-    try{
-      const res = await fetch(base, {
-        method: 'POST',
-        body: body,
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=utf-8' },
-        mode: 'cors',
-        credentials: 'omit',
-        cache: 'no-store'
-      });
-      if(res && res.ok){
-        const j = await res.json();
-        if(j){
-          if(isBusyResp(j)) setCloudState('busy'); else setCloudState('ok');
-          return j;
-        }
-      }
-    }catch(e){ console.warn('POST 请求失败，尝试 GET 兜底', e); }
-
-    /* GET 兜底：只给查询用（保存数据体积大，GET 会被 URL 长度截断） */
-    if(service === 'App.Table.Get' || service === 'App.Table.FreeQuery'){
+      /* 首选 POST 表单（大数据也能传） */
       try{
-        const res2 = await fetch(base + '&' + body.toString(), { method:'GET', mode:'cors', credentials:'omit', cache:'no-store' });
-        if(res2 && res2.ok){
-          const j2 = await res2.json();
-          if(j2){ if(isBusyResp(j2)) setCloudState('busy'); else setCloudState('ok'); }
-          return j2;
+        const res = await fetch(base, {
+          method: 'POST',
+          body: body,
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=utf-8' },
+          mode: 'cors',
+          credentials: 'omit',
+          cache: 'no-store'
+        });
+        if(res && res.ok){
+          const j = await res.json();
+          if(j){
+            if(isBusyResp(j)) setCloudState('busy'); else setCloudState('ok');
+            if(domains[di] !== getApiDomain()) setApiDomain(domains[di]);
+            return j;
+          }
         }
-      }catch(e2){ console.warn('API请求失败', e2); setCloudState('fail'); }
+      }catch(e){ console.warn('POST 请求失败（' + domains[di] + '）', e); }
+
+      /* GET 兜底：只给查询用（保存数据体积大，GET 会被 URL 长度截断） */
+      if(service === 'App.Table.Get' || service === 'App.Table.FreeQuery'){
+        try{
+          const res2 = await fetch(base + '&' + body.toString(), { method:'GET', mode:'cors', credentials:'omit', cache:'no-store' });
+          if(res2 && res2.ok){
+            const j2 = await res2.json();
+            if(j2){
+              if(isBusyResp(j2)) setCloudState('busy'); else setCloudState('ok');
+              if(domains[di] !== getApiDomain()) setApiDomain(domains[di]);
+              return j2;
+            }
+          }
+        }catch(e2){ console.warn('GET 请求失败（' + domains[di] + '）', e2); }
+      }
     }
+    setCloudState('fail');
     return null;
   }
 
@@ -696,16 +715,43 @@ document.addEventListener('DOMContentLoaded', function(){
       return false;
     }
     setSync('正在上传云端…', '#f59e0b');
-    const payload = JSON.stringify({ students, shopGoods, redeemLogs, homeworks, notices, dailyLogs, attendLogs, updatedAt: Date.now() });
+    const stamp = Date.now();
+    const payload = JSON.stringify({ students, shopGoods, redeemLogs, homeworks, notices, dailyLogs, attendLogs, updatedAt: stamp });
 
     let existId = null;
+    let cloudTs = 0;
+    let cloudStudents = 0;
     try{
       const q = await tableQuery({ where: JSON.stringify([['user_id', '=', currentUser]]) }, 8000);
       const rows = rowsOf(q);
       let row = (rows || []).filter(function(x){ return x && String(x['user_id'] || '') === String(currentUser); })[0] || null;
       if(!row){ row = await cloudFindRow(currentUser, 8000); }
-      if(row && row.id) existId = row.id;
+      if(row){
+        if(row.id) existId = row.id;
+        try{
+          const cd = row['shopdata'] ? JSON.parse(row['shopdata']) : null;
+          if(cd && !Array.isArray(cd)){
+            cloudTs = Number(cd.updatedAt) || 0;
+            cloudStudents = (cd.students || []).length;
+          }else if(Array.isArray(cd)){
+            cloudStudents = cd.length;
+          }
+        }catch(e){ cloudTs = 0; cloudStudents = 0; }
+      }
     }catch(e){ console.warn('查询已有记录失败', e); }
+
+    /* 防覆盖：云端版本比本机已知版本更新（说明别的设备刚记录过），暂停这一次覆盖 */
+    if(!opt.force && cloudTs && dataVersion && cloudTs > dataVersion + 1500){
+      setSync('⚠️ 云端有更新的数据，已暂停覆盖', '#ef4444');
+      if(!opt.silent) toast('⚠️ 云端数据比本机新（别的设备刚记录过），已暂停上传。请先点「从云端刷新」把新数据取回来再继续。');
+      return 'conflict';
+    }
+    /* 防清空：本机一个学生都没有、云端却有整套数据 → 绝不覆盖 */
+    if(!opt.force && cloudTs && cloudStudents > 0 && students.length === 0){
+      setSync('⚠️ 本机为空，已阻止覆盖云端', '#ef4444');
+      if(!opt.silent) toast('⚠️ 本机现在是空的，云端有 ' + cloudStudents + ' 名学生，已阻止这次覆盖。请点「从云端刷新」重新取回数据。');
+      return 'conflict';
+    }
 
     const dataObj = {
       'user_id': currentUser,
@@ -733,6 +779,13 @@ document.addEventListener('DOMContentLoaded', function(){
         break;
       }
       if(cloudOk(j)){
+        dataVersion = stamp;
+        pushLockTs = stamp;
+        localDirty = false;
+        try{
+          localStorage.setItem('class_pending_' + currentUser, '0');
+          localStorage.setItem('class_backup_' + currentUser, JSON.stringify({ students, shopGoods, redeemLogs, homeworks, notices, dailyLogs, attendLogs, updatedAt: stamp }));
+        }catch(e){}
         const t = new Date().toLocaleTimeString();
         setSync('✅ 云端已保存 ' + t, '#10b981');
         if(!opt.silent) toast('✅ 已同步到云端 ' + t);
@@ -784,16 +837,59 @@ document.addEventListener('DOMContentLoaded', function(){
       }, '用云端覆盖本机');
   }
 
+  /* ================= 自动同步（换设备不用手点） ================= */
+  let autoSyncTimer = null;
+  let autoPullBusy = false;
+
+  async function autoPullOnce(){
+    if(!currentUser) return;
+    if(readOnly) return;
+    if(document.hidden) return;
+    if(autoPullBusy || cloudOffline) return;
+    if(saveTimer) return;          /* 还有没传完的保存，先让它传完 */
+    autoPullBusy = true;
+    try{
+      const res = await fetchCloudBackup(currentUser, 12000);
+      if(res.ok && res.data){
+        const cts = Number(res.data.updatedAt) || 0;
+        if(cts && cts > dataVersion + 2000){
+          if(localDirty){
+            setSync('⚠️ 云端有更新的数据，本机还有未上传的修改', '#f59e0b');
+          }else{
+            applyBackupData(res.data);
+            renderAll();
+            setSync('☁️ 已同步（版本 ' + fmtClock(cts) + '）', '#10b981');
+            toast('已自动同步其他设备的新记录（' + fmtClock(cts) + '）');
+          }
+        }else if(cts && !localDirty){
+          setSync('☁️ 已同步（版本 ' + fmtClock(Math.max(cts, dataVersion)) + '）', '#10b981');
+        }
+      }
+    }catch(e){ console.warn('自动同步失败', e); }
+    finally{ autoPullBusy = false; }
+  }
+
+  function startAutoSync(){
+    if(autoSyncTimer) return;
+    autoSyncTimer = setInterval(function(){ autoPullOnce(); }, 45000);
+    document.addEventListener('visibilitychange', function(){ if(!document.hidden) autoPullOnce(); });
+    setTimeout(function(){ autoPullOnce(); }, 3000);
+  }
+
   function scheduleSave(){
+    localDirty = true;
     try{
       localStorage.setItem('class_backup_' + currentUser, JSON.stringify({ students, shopGoods, redeemLogs, homeworks, notices, dailyLogs, attendLogs, updatedAt: Date.now() }));
     }catch(e){ console.warn('本地保存失败', e); }
     clearTimeout(saveTimer);
     saveTimer = setTimeout(async function(){
       const ok = await pushToCloud({ silent: true }).catch(function(){ return false; });
-      if(!ok){
-        /* 失败后再自动重试一次，避免网络抖动导致没传上去 */
-        setTimeout(function(){ pushToCloud({ silent: true }).catch(function(){}); }, 4000);
+      if(ok !== true){
+        /* 没传上去：标记为“待上传”，并自动重试，避免换设备时丢这一笔 */
+        try{ localStorage.setItem('class_pending_' + currentUser, '1'); }catch(e){}
+        if(ok !== 'conflict'){
+          setTimeout(function(){ pushToCloud({ silent: true }).catch(function(){}); }, 4000);
+        }
       }
     }, 1500);
   }
@@ -823,6 +919,8 @@ document.addEventListener('DOMContentLoaded', function(){
     notices = d.notices || '';
     dailyLogs = d.dailyLogs || [];
     attendLogs = d.attendLogs || [];
+    dataVersion = Number(d.updatedAt) || 0;
+    localDirty = false;
     try{
       const td = todayStr();
       const day = attendLogs.filter(function(x){ return String(x.date) === td; })[0];
@@ -838,6 +936,16 @@ document.addEventListener('DOMContentLoaded', function(){
     const log = (d.students || []).reduce(function(n,s){ return n + ((s.logs && s.logs.length) || 0); }, 0);
     const daily = (d.dailyLogs || []).length;
     return { stu: stu, log: log, daily: daily };
+  }
+
+  function fmtClock(ts){
+    if(!ts) return '无记录';
+    const d = new Date(Number(ts));
+    if(isNaN(d.getTime())) return '无记录';
+    const pad = function(n){ return String(n).padStart(2, '0'); };
+    const today = new Date();
+    const sameDay = d.getFullYear() === today.getFullYear() && d.getMonth() === today.getMonth() && d.getDate() === today.getDate();
+    return (sameDay ? '今天 ' : (String(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ')) + pad(d.getHours()) + ':' + pad(d.getMinutes());
   }
 
   function backupStatText(prefix, d){
@@ -907,6 +1015,18 @@ document.addEventListener('DOMContentLoaded', function(){
 
   /* 云端数据：返回 { ok:布尔(请求是否成功), data:数据或null } */
   async function fetchCloudBackup(user, timeoutMs){
+    /* 网络抖动时自动重读 3 次，避免手机端偶尔读到空 */
+    let lastErr = true;
+    for(let attempt = 0; attempt < 3; attempt++){
+      const res = await fetchCloudBackupOnce(user, timeoutMs);
+      if(res.ok) return res;
+      lastErr = false;
+      if(attempt < 2) await sleep(700);
+    }
+    return { ok: false, data: null };
+  }
+
+  async function fetchCloudBackupOnce(user, timeoutMs){
     try{
       cloudLastFail = false;
       const r = await tableQuery({ where: JSON.stringify([['user_id', '=', user]]) }, timeoutMs);
@@ -1029,7 +1149,7 @@ document.addEventListener('DOMContentLoaded', function(){
       /* 本机没有这个账号（换了设备）：先查云端，有数据就自动绑定 */
       if(!saved){
         $('loginErr').textContent = '正在检查云端账号…';
-        const probe = await fetchCloudBackup(u, 6000);
+        const probe = await fetchCloudBackup(u, 12000);
         if(!probe.ok){
           $('loginErr').style.color = '#ef4444';
           $('loginErr').textContent = cloudBusy
@@ -1055,7 +1175,7 @@ document.addEventListener('DOMContentLoaded', function(){
       let cloudData = null;
       let cloudReadOk = false;
       try{
-        const res = await fetchCloudBackup(u, 6000);
+        const res = await fetchCloudBackup(u, 12000);
         if(res.ok){ cloudReadOk = true; cloudData = res.data; }
       }catch(e){ console.warn('同步失败', e); }
 
@@ -1077,23 +1197,19 @@ document.addEventListener('DOMContentLoaded', function(){
       let chosen = null;   /* 'cloud' | 'local' */
       if(cloudData && localData){
         const cs = backupStat(cloudData), ls = backupStat(localData);
+        const cts = Number(cloudData.updatedAt) || 0;
+        const lts = Number(localData.updatedAt) || 0;
         const cloudEmpty = cs.stu === 0 && cs.log === 0 && cs.daily === 0;
         const localEmpty = ls.stu === 0 && ls.log === 0 && ls.daily === 0;
-        const same = cs.stu === ls.stu && cs.log === ls.log && cs.daily === ls.daily;
+        const pending = localStorage.getItem('class_pending_' + u) === '1';
         if(cloudEmpty && !localEmpty){
           chosen = 'local';          /* 云端是空壳，本机有真数据 */
-        }else if(localEmpty && !cloudEmpty){
-          chosen = 'cloud';          /* 本机空，云端有数据 */
-        }else if(same){
-          chosen = 'cloud';
+        }else if(pending && !localEmpty && ls.log >= cs.log - 2 && lts && lts >= cts - 2000){
+          /* 本机有没传上去的修改，且不比云端旧 → 用本机并入云 */
+          chosen = 'local';
         }else{
-          chosen = await uiChoice(
-            '选择要使用的数据',
-            '☁️ ' + backupStatText('云端数据', cloudData) + '\n' +
-            '💻 ' + backupStatText('本机数据', localData) + '\n\n' +
-            '两份数据不一致，请选择这次进入系统要用的版本。\n（选「保留本机数据」后，下次保存会覆盖云端）',
-            [{ label: '使用云端数据', value: 'cloud', primary: true }, { label: '保留本机数据', value: 'local' }]
-          );
+          /* 其余一律以云端为准：云端是跨设备的唯一真相，不再弹窗让用户选 */
+          chosen = 'cloud';
         }
       }else if(cloudData){
         chosen = 'cloud';
@@ -1103,21 +1219,28 @@ document.addEventListener('DOMContentLoaded', function(){
 
       if(chosen === 'cloud' && cloudData){
         applyBackupData(cloudData);
+        try{ localStorage.setItem('class_pending_' + u, '0'); }catch(e){}
         const st = backupStat(cloudData);
-        toast('已从云端自动恢复：学生 ' + st.stu + ' 人 · 积分记录 ' + st.log + ' 条 · 日清 ' + st.daily + ' 次');
+        const cts = Number(cloudData.updatedAt) || 0;
+        toast('已使用云端数据（' + fmtClock(cts) + '）：学生 ' + st.stu + ' 人 · 积分记录 ' + st.log + ' 条');
       }
       if(chosen === 'local' && localData) applyBackupData(localData);
       renderAll();
       if(!cloudData || chosen === 'local'){
         /* 云端没有记录 / 云端是空壳 / 选了本机：补推一次，方便以后换设备 */
-        setTimeout(function(){ try{ pushToCloud({ silent: true }); }catch(e){} }, 200);
+        setTimeout(function(){ try{ pushToCloud({ silent: true, force: (chosen === 'local') }); }catch(e){} }, 200);
       }
       if(cloudOffline){
         setSync('⚠️ 离线模式（禁止上传）', '#ef4444');
         setCloudState('busy');
-      }else if(chosen === 'cloud' && cloudData) syncStatus.textContent = '云端已连接';
-      else if(chosen === 'local') syncStatus.textContent = '本机数据（下次保存覆盖云端）';
+      }else if(chosen === 'cloud' && cloudData){
+        const st = backupStat(cloudData);
+        const cts = Number(cloudData.updatedAt) || 0;
+        setSync('☁️ ' + st.stu + '人/' + st.log + '条 · ' + fmtClock(cts), '#10b981');
+      }
+      else if(chosen === 'local') syncStatus.textContent = '本机数据（正在上传云端）';
       else if(!cloudOffline) syncStatus.textContent = '本地模式运行中';
+      startAutoSync();
 
       $('loginErr').textContent = '';
       showWelcome();
@@ -2576,6 +2699,7 @@ document.addEventListener('DOMContentLoaded', function(){
     };
   };
 
+
   /* ================= 班级公告 ================= */
   $('btnNotice').onclick = function(){
     const box = $('modalBox');
@@ -2861,6 +2985,14 @@ document.addEventListener('DOMContentLoaded', function(){
   };
 
   /* ================= 导出报表 ================= */
+  if($('btnPullNow')){
+    $('btnPullNow').onclick = function(){
+      if(!currentUser){ toast('请先登录'); return; }
+      cloudOffline = false;
+      pullFromCloudNow();
+    };
+  }
+
   if($('btnSyncNow')){
     $('btnSyncNow').onclick = async function(){
       if(!currentUser){ toast('请先登录'); return; }
@@ -2872,7 +3004,21 @@ document.addEventListener('DOMContentLoaded', function(){
       }
       const ok = await pushToCloud();
       this.disabled = false;
-      if(ok) toast('✅ 已上传：学生 ' + students.length + ' 人 · 积分记录 ' + students.reduce(function(n,s){ return n + ((s.logs && s.logs.length) || 0); }, 0) + ' 条 · 日清 ' + dailyLogs.length + ' 次');
+      if(ok === true){
+        toast('✅ 已上传：学生 ' + students.length + ' 人 · 积分记录 ' + students.reduce(function(n,s){ return n + ((s.logs && s.logs.length) || 0); }, 0) + ' 条 · 日清 ' + dailyLogs.length + ' 次');
+        /* 回读校验：确认云端版本就是刚才上传的这一版 */
+        const verify = await fetchCloudBackup(currentUser, 8000);
+        if(verify.ok && verify.data){
+          const cts = Number(verify.data.updatedAt) || 0;
+          if(cts && Math.abs(cts - dataVersion) < 3000){
+            setSync('✅ 云端已确认（版本 ' + fmtClock(cts) + '）', '#10b981');
+          }else{
+            setSync('⚠️ 云端版本与本次上传不一致，请再点一次同步', '#f59e0b');
+          }
+        }
+      }else if(ok === 'conflict'){
+        toast('⚠️ 云端数据比本机新（别的设备刚记录过），本次没有覆盖。请点「从云端刷新」取回最新数据。');
+      }
     };
   }
 
@@ -4009,4 +4155,3 @@ document.addEventListener('DOMContentLoaded', function(){
 </script>
 </body>
 </html>
-<!-- （注：内容由AI生成） -->
